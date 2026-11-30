@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { load, transaction, newId } from "./lib/db.js";
@@ -6,7 +7,7 @@ import { avanceObjetivo } from "./lib/recomendaciones.js";
 import { createSupabaseAuth } from "./lib/supabase-auth.js";
 import { SupabaseRest } from "./lib/supabase-rest.js";
 import { handleSupabaseApi } from "./lib/supabase-api.js";
-import { validarTextoObligatorio as texto, validarOpcion as enLista, validarEntero as entero, validarFechaISO as fecha } from "./lib/validaciones.js";
+import { validarTextoObligatorio as texto, validarOpcion as enLista, validarEntero as entero, validarFechaISO as fecha, fechaLocalDelCliente } from "./lib/validaciones.js";
 
 // Carga .env sin dependencias externas; las variables ya definidas en el entorno tienen prioridad.
 try {
@@ -65,7 +66,9 @@ const fail = (status, message) => {
   throw new HttpError(status, message);
 };
 
-const hoyISO = () => new Date().toISOString().slice(0, 10);
+// "Hoy" según la persona que hace la petición (cabecera X-Fecha-Local); si no llega o es inválida, se usa la fecha UTC.
+const contextoFecha = new AsyncLocalStorage();
+const hoyISO = () => contextoFecha.getStore()?.fecha ?? new Date().toISOString().slice(0, 10);
 
 
 /* ---------- Serializadores ---------- */
@@ -106,9 +109,9 @@ const ultimaSemana = (db) =>
   db.tendencias.filter((t) => t.estado === "publicada").map((t) => t.semana).sort().at(-1) ?? null;
 
 function generarNotificacionesProximas(db) {
-  const hoy = new Date(`${hoyISO()}T00:00:00`);
+  const hoy = new Date(`${hoyISO()}T00:00:00Z`);
   const manana = new Date(hoy);
-  manana.setDate(manana.getDate() + 1);
+  manana.setUTCDate(manana.getUTCDate() + 1);
   const fechasPermitidas = new Set([hoy.toISOString().slice(0, 10), manana.toISOString().slice(0, 10)]);
   const publicacionesVigentes = db.publicaciones.filter((p) =>
     p.usuarioId === USUARIO && p.estado === "programada" && fechasPermitidas.has(p.fecha)
@@ -122,13 +125,19 @@ function generarNotificacionesProximas(db) {
 
   for (const p of publicacionesVigentes) {
     const clave = `pub:${p.id}:${p.fecha}`;
-    if (db.notificaciones.some((n) => n.usuarioId === USUARIO && n.clave === clave)) continue;
-    const dias = Math.round((new Date(`${p.fecha}T00:00:00`) - hoy) / 86_400_000);
+    const dias = Math.round((new Date(`${p.fecha}T00:00:00Z`) - hoy) / 86_400_000);
+    const aviso = dias === 0 ? `Hoy publicas "${p.titulo}"` : `Mañana publicas "${p.titulo}"`;
+    const previa = db.notificaciones.find((n) => n.usuarioId === USUARIO && n.clave === clave);
+    if (previa) {
+      // El día cambió (de "mañana" a "hoy") o el aviso se guardó con otra fecha: se corrige y vuelve a quedar sin leer.
+      if (previa.aviso !== aviso) { previa.aviso = aviso; previa.leido = false; }
+      continue;
+    }
     db.notificaciones.push({
       id: newId("not"),
       usuarioId: USUARIO,
       clave,
-      aviso: dias === 0 ? `Hoy publicas "${p.titulo}"` : `Mañana publicas "${p.titulo}"`,
+      aviso,
       fecha: new Date().toISOString(),
       leido: false,
       tipo: "publicacion",
@@ -989,7 +998,7 @@ async function serveStatic(res, pathname) {
   }
 }
 
-createServer(async (req, res) => {
+createServer((req, res) => contextoFecha.run({ fecha: fechaLocalDelCliente(req.headers["x-fecha-local"]) }, async () => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   try {
     // Endpoint público y ligero para que Render compruebe que el proceso está vivo.
@@ -1011,6 +1020,7 @@ createServer(async (req, res) => {
         }
         const context = await authenticatedContext(req, res);
         const result = await handleSupabaseApi(req.method, url.pathname, body, url.searchParams, context, {
+          hoy: hoyISO(),
           getTrends: process.env.CREATORBRAIN_TEST_NO_NEWS === "1" ? async () => null : noticiasReales,
         });
         if (result === null) throw new HttpError(404, "Ruta no encontrada.");
@@ -1029,4 +1039,4 @@ createServer(async (req, res) => {
     console.error(err);
     json(res, 500, { error: "Algo salió mal en el servidor. Intenta de nuevo en un momento." });
   }
-}).listen(PORT, "0.0.0.0", () => console.log(`CreatorBrain listo en el puerto ${PORT}`));
+})).listen(PORT, "0.0.0.0", () => console.log(`CreatorBrain listo en el puerto ${PORT}`));
